@@ -615,7 +615,7 @@ async function loadProjects() {
   syncWindowTitle();   // and this is where a session's title finally arrives
 }
 
-let archOpen = false;   // the «بایگانی» section, collapsed by default
+const archOpen = new Set();   // groups whose «بایگانی» is open; collapsed by default
 
 function renderProjects(projects) {
   // The sidebar repaints on every event, and `/resume` puts the KEYBOARD in it
@@ -648,23 +648,51 @@ function renderProjects(projects) {
 
   // Sections, each with a count (§D4): pinned first, then everything else.
   // The pin mark on every pinned row said the same thing once per row.
-  const section = (text, n) => {
+  const section = (text, n, addProject = false) => {
     const head = document.createElement("h3");
     head.className = "side-title";
     head.append(document.createTextNode(text), countPill(n));
+    if (addProject) {
+      // A home with no projects yet (a fresh system home once the drive took
+      // every chat) had no way in: its group was a heading and a 0. The picker
+      // decides the group, since a project's home is where its folder lives.
+      const add = actionButton(SVG.plus, FA.addProject);
+      add.addEventListener("click", () => chooseProject(""));
+      head.append(add);
+    }
     ui.projects.append(head);
+  };
+  // «بایگانی» as a collapsible tail of its own group (keyed by home id): one
+  // shared section at the bottom mixed the system's archive with a drive's.
+  const archBlock = (list, id) => {
+    if (!list.length) return;
+    const open = archOpen.has(id);
+    const head = document.createElement("button");
+    head.type = "button";
+    head.className = "proj-head arch-head";
+    head.setAttribute("aria-expanded", String(open));
+    head.innerHTML = SVG.caret;
+    head.append(label(`${FA.archiveSection} (${list.length})`));
+    head.addEventListener("click", () => {
+      if (open) archOpen.delete(id); else archOpen.add(id);
+      renderProjects(projects);
+    });
+    ui.projects.append(head);
+    if (open) for (const proj of list) ui.projects.append(projEl(proj, projects));
   };
   if (lastHomes.length > 1) {
     // One group per Claude home (server.py homes()): the system's own chats,
     // then each plugged-in drive's. A row's group is the home its chats RUN
     // in, so the heading is a fact, not decoration. Pinned rows lead their
     // own group instead of a shared section.
+    const homeOf = (p) => p.home ?? "system";
     for (const home of lastHomes) {
-      const mine = active.filter((p) => (p.home ?? "system") === home.id);
-      section(home.id === "system" ? FA.homeSystem : home.name, mine.length);
+      const mine = active.filter((p) => homeOf(p) === home.id);
+      section(home.id === "system" ? FA.homeSystem : home.name, mine.length, true);
       for (const proj of [...mine.filter((p) => p.pinned), ...mine.filter((p) => !p.pinned)]) {
         ui.projects.append(projEl(proj, projects));
       }
+      archBlock(archived.filter((p) => homeOf(p) === home.id), home.id);
     }
   } else {
     const pinned = active.filter((p) => p.pinned);
@@ -675,21 +703,7 @@ function renderProjects(projects) {
     }
     section(FA.projects, rest.length);
     for (const proj of rest) ui.projects.append(projEl(proj, projects));
-  }
-
-  if (archived.length) {
-    const head = document.createElement("button");
-    head.type = "button";
-    head.className = "proj-head arch-head";
-    head.setAttribute("aria-expanded", String(archOpen));
-    head.innerHTML = SVG.caret;
-    head.append(label(`${FA.archiveSection} (${archived.length})`));
-    head.addEventListener("click", () => {
-      archOpen = !archOpen;
-      renderProjects(projects);
-    });
-    ui.projects.append(head);
-    if (archOpen) for (const proj of archived) ui.projects.append(projEl(proj, projects));
+    archBlock(archived, "all");
   }
 
   if (focusedSession) {

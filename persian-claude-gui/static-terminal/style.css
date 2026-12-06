@@ -565,6 +565,10 @@ body.rail .layout-btn { inline-size: auto; }
   line-height: 18px;
   color: var(--fg-faint);
 }
+/* A home's «افزودن پروژه» +: always shown (an empty home has no row to hover),
+   pushed to the far end of the heading. Same selector weight as the hover rule
+   below would lose on source order, hence the doubled class. */
+.side-title .sess-act.sess-act { opacity: 1; width: 24px; margin-inline-start: auto; }
 /* The extension's .groupCount (§8.1): the badge colours, 10px radius. */
 .count-pill {
   flex: none;

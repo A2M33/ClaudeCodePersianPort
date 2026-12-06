@@ -335,6 +335,8 @@ window.FA = {
   // Sidebar group of the system's own chats, shown only when a drive with its
   // own Claude home is plugged in (server.py homes()).
   homeSystem: "این سیستم",
+  // The + on each home's heading: pick a folder to start a project in it.
+  addProject: "افزودن پروژه",
 
   /* Concurrent conversations. Each open session is a separate running Claude —
      «نشست» is the same word the statusline already uses for it. `tabFresh` is
