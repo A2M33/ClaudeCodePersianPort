@@ -77,6 +77,7 @@ let currentSession = null;
 const expanded = new Set();   // lowercased project paths open in the sidebar
 let autoExpanded = null;      // the project `expanded` was last auto-opened for
 let lastProjects = [];        // what /api/projects last answered, for a repaint
+let lastHomes = [];           // ...and its homes: more than one = one sidebar group each
 let searchQuery = "";        // the sidebar's search field (renderSearch)
 const TITLE_MAX = 60;         // server.py TITLE_MAX
 
@@ -604,6 +605,7 @@ async function loadProjects() {
     }
   }
   setChrome();
+  lastHomes = data.homes ?? [];
   lastProjects = data.projects ?? [];
   renderProjects(lastProjects);
   paintOpenTabs();   // titles may have only just arrived
@@ -652,14 +654,28 @@ function renderProjects(projects) {
     head.append(document.createTextNode(text), countPill(n));
     ui.projects.append(head);
   };
-  const pinned = active.filter((p) => p.pinned);
-  const rest = active.filter((p) => !p.pinned);
-  if (pinned.length) {
-    section(FA.pinnedProject, pinned.length);
-    for (const proj of pinned) ui.projects.append(projEl(proj, projects));
+  if (lastHomes.length > 1) {
+    // One group per Claude home (server.py homes()): the system's own chats,
+    // then each plugged-in drive's. A row's group is the home its chats RUN
+    // in, so the heading is a fact, not decoration. Pinned rows lead their
+    // own group instead of a shared section.
+    for (const home of lastHomes) {
+      const mine = active.filter((p) => (p.home ?? "system") === home.id);
+      section(home.id === "system" ? FA.homeSystem : home.name, mine.length);
+      for (const proj of [...mine.filter((p) => p.pinned), ...mine.filter((p) => !p.pinned)]) {
+        ui.projects.append(projEl(proj, projects));
+      }
+    }
+  } else {
+    const pinned = active.filter((p) => p.pinned);
+    const rest = active.filter((p) => !p.pinned);
+    if (pinned.length) {
+      section(FA.pinnedProject, pinned.length);
+      for (const proj of pinned) ui.projects.append(projEl(proj, projects));
+    }
+    section(FA.projects, rest.length);
+    for (const proj of rest) ui.projects.append(projEl(proj, projects));
   }
-  section(FA.projects, rest.length);
-  for (const proj of rest) ui.projects.append(projEl(proj, projects));
 
   if (archived.length) {
     const head = document.createElement("button");

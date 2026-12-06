@@ -764,15 +764,154 @@ def global_config_path() -> Path:
     return (Path(env) if env else Path.home()) / ".claude.json"
 
 
-def chrome_default_enabled() -> bool:
+def chrome_default_enabled(home: dict | None = None) -> bool:
     """The TUI's «/chrome → Enabled by default» choice, which `-p` does not
     read for itself (see spawn_args). False on any read or parse failure: a
     missing extension must never stop a conversation from starting."""
+    path = home_global_config(home) if home is not None else global_config_path()
     try:
-        data = json.loads(global_config_path().read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
     return isinstance(data, dict) and data.get("claudeInChromeDefaultEnabled") is True
+
+
+# --- Claude homes: the system one, plus extra ones on removable drives ----------
+#
+# A home is a folder that plays `~` for the CLI: <home>/.claude holds the
+# transcripts, memory, settings and skills, <home>/.claude.json the global
+# config. The system home is Path.home(). An extra home lives on a drive found by
+# its VOLUME LABEL, so a USB drive works on whatever letter Windows hands it, and
+# it owns every project under its `scope` folder: a chat whose cwd is there runs
+# with USERPROFILE/HOME pointed at that home, so nothing it writes lands on the
+# system disk, and its transcripts are read from there. Configured in
+# <config_dir>/homes.json:
+#
+#   {"homes": [{"id": "a2m33", "name": "هارد A2M33", "label": "A2M33",
+#               "home": "Claude\\home", "scope": "Claude"}]}
+#
+# `home` and `scope` are relative to the drive root (or absolute, without a
+# label); `scope` defaults to `home`. A home whose drive is unplugged is simply
+# absent: its projects leave the sidebar until the drive comes back. No file,
+# no extra homes -- the window behaves exactly as before.
+HOMES_FILE = config_dir() / "homes.json"
+SYSTEM_HOME_ID = "system"
+_HOMES_TTL = 3.0   # the sidebar refreshes on every event; a drive check per event is waste
+_HOMES_CACHE: list = [0.0, None]
+_HOMES_LOCK = threading.Lock()
+
+
+def _volume_roots_by_label() -> dict[str, str]:
+    """{lowercased volume label: "X:\\"} for the drives mounted right now."""
+    if os.name != "nt":
+        return {}
+    import ctypes
+    import string
+    kernel32 = ctypes.windll.kernel32
+    # No "insert a disk" box for an empty card reader or DVD drive.
+    kernel32.SetErrorMode(0x0001 | 0x8000)
+    out: dict[str, str] = {}
+    buf = ctypes.create_unicode_buffer(261)
+    for letter in string.ascii_uppercase:
+        root = f"{letter}:\\"
+        if kernel32.GetDriveTypeW(root) <= 1:   # unknown, or no such root
+            continue
+        if kernel32.GetVolumeInformationW(root, buf, 261, None, None, None, None, 0):
+            out.setdefault(buf.value.lower(), root)
+    return out
+
+
+def _load_homes() -> list[dict]:
+    found = [{"id": SYSTEM_HOME_ID, "name": "", "home": Path.home(), "scope": None,
+              "claude": claude_config_dir()}]
+    try:
+        data = json.loads(HOMES_FILE.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return found
+    entries = data.get("homes") if isinstance(data, dict) else None
+    roots: dict[str, str] | None = None
+    seen = {SYSTEM_HOME_ID}
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        hid = entry.get("id")
+        if not isinstance(hid, str) or not hid or hid in seen:
+            continue
+        base: Path | None = None
+        label = entry.get("label")
+        if isinstance(label, str) and label:
+            if roots is None:
+                roots = _volume_roots_by_label()
+            root = roots.get(label.lower())
+            if root is None:
+                continue   # its drive is not plugged in
+            base = Path(root)
+
+        def at(key: str) -> Path | None:
+            raw = entry.get(key)
+            if not isinstance(raw, str) or not raw.strip():
+                return None
+            path = Path(raw.strip())
+            if path.is_absolute():
+                return path
+            return base / path if base is not None else None
+
+        home = at("home")
+        if home is None or not (home / ".claude").is_dir():
+            continue
+        name = entry.get("name")
+        found.append({"id": hid, "name": name if isinstance(name, str) and name else hid,
+                      "home": home, "scope": at("scope") or home, "claude": home / ".claude"})
+        seen.add(hid)
+    return found
+
+
+def homes() -> list[dict]:
+    """Every home available right now, the system one first."""
+    with _HOMES_LOCK:
+        now = time.monotonic()
+        if _HOMES_CACHE[1] is None or now - _HOMES_CACHE[0] > _HOMES_TTL:
+            _HOMES_CACHE[:] = [now, _load_homes()]
+        return _HOMES_CACHE[1]
+
+
+def _inside(path: Path | str, folder: Path) -> bool:
+    p = os.path.normcase(os.path.abspath(str(path))).rstrip("\\/")
+    f = os.path.normcase(os.path.abspath(str(folder))).rstrip("\\/")
+    return p == f or p.startswith(f + os.sep)
+
+
+def home_for(cwd: Path | str | None) -> dict:
+    """The home that owns a project: the first extra home whose scope holds it,
+    else the system one."""
+    available = homes()
+    if cwd:
+        for home in available[1:]:
+            if home["scope"] is not None and _inside(cwd, home["scope"]):
+                return home
+    return available[0]
+
+
+def home_env(home: dict) -> dict | None:
+    """Environment for a CLI (or statusline) run in this home; None = inherit."""
+    if home["id"] == SYSTEM_HOME_ID:
+        return None
+    env = dict(os.environ)
+    env["USERPROFILE"] = str(home["home"])
+    env["HOME"] = str(home["home"])
+    env.pop("CLAUDE_CONFIG_DIR", None)   # it would win over HOME
+    return env
+
+
+def home_global_config(home: dict) -> Path:
+    if home["id"] == SYSTEM_HOME_ID:
+        return global_config_path()
+    return home["home"] / ".claude.json"
+
+
+def homes_payload() -> list[dict]:
+    """What the window needs to group the sidebar: id and display name."""
+    return [{"id": h["id"], "name": h["name"]} for h in homes()]
 
 
 def _write_private(path: Path, text: str) -> None:
@@ -1148,7 +1287,26 @@ class TabHub:
         self.hub.reset(self.tab)
 
 
+# The system home's transcripts. Every lookup goes through projects_dir_for()
+# or all_projects_dirs(): a project on an extra home keeps its transcripts there.
 PROJECTS_DIR = Path.home() / ".claude" / "projects"
+
+
+def _projects_of(home: dict) -> Path:
+    # The system home reads the module global, looked up per call, so the
+    # tests that point PROJECTS_DIR at a temp folder keep working.
+    return PROJECTS_DIR if home["id"] == SYSTEM_HOME_ID else home["claude"] / "projects"
+
+
+def projects_dir_for(cwd: Path | str | None) -> Path:
+    return _projects_of(home_for(cwd))
+
+
+def all_projects_dirs() -> list[tuple[dict, Path]]:
+    """(home, its projects folder) for every available home that has one."""
+    return [(h, _projects_of(h)) for h in homes() if _projects_of(h).is_dir()]
+
+
 RECENTS_FILE = HERE / "recents.json"
 ARCHIVED_FILE = HERE / "archived.json"
 PINNED_FILE = HERE / "pinned.json"
@@ -1171,15 +1329,16 @@ def transcript_dir(cwd: Path) -> Path | None:
     fall back to reading the `cwd` recorded inside each transcript. The fallback
     is what keeps history working if the naming scheme ever changes.
     """
-    if not PROJECTS_DIR.is_dir():
+    projects = projects_dir_for(cwd)
+    if not projects.is_dir():
         return None
 
-    guess = PROJECTS_DIR / str(cwd).replace(":", "-").replace("\\", "-").replace("/", "-")
+    guess = projects / str(cwd).replace(":", "-").replace("\\", "-").replace("/", "-")
     if guess.is_dir():
         return guess
 
     target = str(cwd).lower()
-    for candidate in PROJECTS_DIR.iterdir():
+    for candidate in projects.iterdir():
         if not candidate.is_dir():
             continue
         for transcript in candidate.glob("*.jsonl"):
@@ -1339,10 +1498,9 @@ def search_transcripts(query: str) -> list[dict]:
     it, so the window can draw each hit as the row it already knows."""
     q = fold_text(query).strip()
     hits: list[dict] = []
-    if not PROJECTS_DIR.is_dir():
-        return hits
+    candidates = [c for _, folder in all_projects_dirs() for c in folder.iterdir()]
     with _TEXT_LOCK:
-        for candidate in PROJECTS_DIR.iterdir():
+        for candidate in candidates:
             if not candidate.is_dir():
                 continue
             transcripts = list(candidate.glob("*.jsonl"))
@@ -1463,8 +1621,8 @@ def list_projects() -> list[dict]:
             projects[key] = {"path": path_str, "modified": 0.0, "sessions": []}
         return projects[key]
 
-    if PROJECTS_DIR.is_dir():
-        for candidate in PROJECTS_DIR.iterdir():
+    for _home, folder in all_projects_dirs():
+        for candidate in folder.iterdir():
             if not candidate.is_dir():
                 continue
             transcripts = list(candidate.glob("*.jsonl"))
@@ -1518,6 +1676,9 @@ def list_projects() -> list[dict]:
         # folder's own name, so there is nothing to send.
         if entry["path"].lower() in names:
             entry["name"] = names[entry["path"].lower()]
+        # Which home owns it, by its path -- the same rule a spawn uses, so the
+        # group a row is drawn in is the home its chats run in.
+        entry["home"] = home_for(entry["path"])["id"]
     return result
 
 
@@ -2399,15 +2560,16 @@ BASE16 = ("#3b3b3b", "#cd3131", "#0dbc79", "#e5e510", "#3b8eea", "#bc3fbc",
 CUBE = (0, 95, 135, 175, 215, 255)
 
 
-def statusline_command() -> str | None:
+def statusline_command(home: dict | None = None) -> str | None:
     """The target machine's own statusLine command, if it configured one.
 
     Plan §B-7: inherit the user's statusline rather than reinventing it. We run
     their command with the same JSON-on-stdin contract the CLI uses and show
     the output, instead of guessing what they wanted on screen.
     """
+    path = home["claude"] / "settings.json" if home is not None else USER_SETTINGS
     try:
-        settings = json.loads(USER_SETTINGS.read_text(encoding="utf-8"))
+        settings = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     entry = settings.get("statusLine")
@@ -2488,7 +2650,7 @@ def ansi_segments(text: str) -> list[dict]:
     return segments
 
 
-def run_statusline(command: str, payload: dict) -> list[dict] | None:
+def run_statusline(command: str, payload: dict, env: dict | None = None) -> list[dict] | None:
     # NOT shell=True: on Windows that is `cmd /c`, which failed with rc=1 and
     # empty stdout on every quoted exe path, and this function swallowed it, so
     # plan §B-7 passthrough was silently dead. See shell_command().
@@ -2498,6 +2660,7 @@ def run_statusline(command: str, payload: dict) -> list[dict] | None:
             input=json.dumps(payload, ensure_ascii=False),
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            env=env,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -2869,6 +3032,13 @@ HISTORY_LOCK_WAIT = 2.0      # how long a prune may hold us up before we give up
 PROMPT_HISTORY_MAX = 300     # prompts handed to one window; the file has ~9k
 
 
+def history_file(cwd: Path | str | None) -> Path:
+    """The prompt history of the home that owns `cwd` (HISTORY_FILE for the
+    system home): the terminal in that home reads the same file."""
+    home = home_for(cwd)
+    return HISTORY_FILE if home["id"] == SYSTEM_HOME_ID else home["claude"] / "history.jsonl"
+
+
 def _take_history_lock(lock: Path) -> bool:
     """mkdir IS the lock: it is atomic on every filesystem Windows offers, and
     it is the shape proper-lockfile already uses, so the CLI and this server
@@ -2905,12 +3075,13 @@ def read_history(cwd: Path, limit: int = PROMPT_HISTORY_MAX) -> list[str]:
     to walk past, not two. A malformed line is skipped rather than fatal: this
     file is written by another program and is being pruned underneath us.
     """
-    if not HISTORY_FILE.is_file():
+    history = history_file(cwd)
+    if not history.is_file():
         return []
     want = str(cwd).rstrip("\\/").lower()
     out: list[str] = []
     try:
-        with HISTORY_FILE.open("r", encoding="utf-8", errors="replace") as handle:
+        with history.open("r", encoding="utf-8", errors="replace") as handle:
             for line in handle:
                 line = line.strip()
                 if not line:
@@ -2943,10 +3114,11 @@ def append_history(cwd: Path, text: str, session_id: str | None) -> bool:
     """
     if not text.strip():
         return False
-    folder = HISTORY_FILE.parent
+    history = history_file(cwd)
+    folder = history.parent
     if not folder.is_dir():
         return False
-    lock = HISTORY_FILE.with_name(HISTORY_FILE.name + ".lock")
+    lock = history.with_name(history.name + ".lock")
     if not _take_history_lock(lock):
         return False
     try:
@@ -2957,7 +3129,7 @@ def append_history(cwd: Path, text: str, session_id: str | None) -> bool:
             "project": str(cwd),
             "sessionId": session_id or "",
         }
-        with HISTORY_FILE.open("a", encoding="utf-8", newline="\n") as handle:
+        with history.open("a", encoding="utf-8", newline="\n") as handle:
             handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
         return True
     except OSError:
@@ -3271,7 +3443,7 @@ def edit_externally(text: str) -> tuple[str, bool]:
 # FOLDER, and a file has no equivalent check -- `os.startfile` on an arbitrary
 # path runs whatever is associated with it.
 def known_files(cwd: Path | None) -> dict[str, Path]:
-    home = Path.home() / ".claude"
+    home = home_for(cwd)["claude"]
     files = {
         # One file answers four commands: permissions, hooks and the rest all
         # live in settings.json. Naming them separately in the window and
@@ -4089,9 +4261,12 @@ class ClaudeSession:
         # have -- it is left unknown until system/init names it, exactly as for
         # a session started from scratch.
         self.session_id = None if fork_id else resume_id
+        # The home that owns this folder: its transcripts, memory, settings and
+        # skills are the ones this CLI must see, and nothing may land elsewhere.
+        home = home_for(self.cwd)
         args = spawn_args(resume_id=resume_id, fork_id=fork_id,
                           worktree=self.worktree, fork_at=fork_at,
-                          chrome=chrome_default_enabled())
+                          chrome=chrome_default_enabled(home))
 
         # No --settings: hooks supplied that way are ignored entirely by claude
         # 2.1.221. Approvals arrive in-band as
@@ -4111,6 +4286,7 @@ class ClaudeSession:
             errors="replace",
             bufsize=1,
             creationflags=creationflags,
+            env=home_env(home),
         )
         # This process's own incarnation, not the session's: --resume keeps
         # session_id stable across a kill (B-9.8), so session_id alone can't
@@ -4528,10 +4704,16 @@ class ClaudeSession:
         return facts
 
     def _publish_statusline(self, generation: int) -> None:
-        command = statusline_command()
+        # The system home keeps the original zero-argument calls (the tests
+        # stub both functions with exactly that shape).
+        home = home_for(self.cwd)
+        extra = home["id"] != SYSTEM_HOME_ID
+        command = statusline_command(home) if extra else statusline_command()
         if not command or generation != self._generation:
             return
-        segments = run_statusline(command, statusline_payload(self._statusline_facts()))
+        payload = statusline_payload(self._statusline_facts())
+        segments = (run_statusline(command, payload, env=home_env(home)) if extra
+                    else run_statusline(command, payload))
         if segments and generation == self._generation:
             self.hub.publish({"type": "wrapper", "subtype": "statusline",
                               "segments": segments,
@@ -5098,7 +5280,8 @@ class ClaudeSession:
             return
         # Not the CLI's: the Persian labels for its styles, re-read at every
         # spawn so an edited file shows up with the next conversation.
-        info = {**info, "output_style_labels": load_style_labels()}
+        info = {**info, "output_style_labels": load_style_labels(
+            home_for(self.cwd)["claude"] / "output-styles.fa.json")}
         self.init_info = info
         self.hub.publish({"type": "wrapper", "subtype": "init_info", "info": info})
         # The TUI draws its statusline from the moment it starts, not after
@@ -5800,11 +5983,14 @@ class Handler(BaseHTTPRequestHandler):
                 name = _names_lower().get(current.lower())
                 if name:
                     bare["name"] = name
+                bare["home"] = home_for(current)["id"]
                 projects.insert(0, bare)
             self._send_json(HTTPStatus.OK, {
                 "current_cwd": current,
                 "current_session": session.session_id if session is not None else None,
                 "projects": projects,
+                # More than one entry = draw the sidebar in one group per home.
+                "homes": homes_payload(),
             })
         elif parsed.path == "/api/session":
             session_id = params.get("id", [""])[0]
@@ -6511,8 +6697,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             folder = transcript_dir(target)
             if folder is not None:
-                # Always a child of PROJECTS_DIR by construction (the sanitised
-                # name contains no separators; the fallback iterates children).
+                # Always a child of the owning home's projects folder by
+                # construction (the sanitised name contains no separators; the
+                # fallback iterates children).
                 shutil.rmtree(folder, ignore_errors=True)
             drop_project_from_lists(raw, norm)
             self._send_json(HTTPStatus.OK, {"ok": True})

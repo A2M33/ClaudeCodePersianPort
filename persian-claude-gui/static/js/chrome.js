@@ -73,6 +73,7 @@ const RECENT_MAX = 5;
 const expanded = new Set();   // lowercased project paths open in the sidebar
 let autoExpanded = null;      // the project `expanded` was last auto-opened for
 let lastProjects = [];        // what /api/projects last answered, for a repaint
+let lastHomes = [];           // ...and its homes: more than one = one sidebar group each
 let searchQuery = "";        // the sidebar's search field (renderSearch)
 const TITLE_MAX = 60;         // server.py TITLE_MAX
 
@@ -542,6 +543,7 @@ async function loadProjects() {
     }
   }
   setChrome();
+  lastHomes = data.homes ?? [];
   lastProjects = data.projects ?? [];
   renderProjects(lastProjects);
   paintOpenTabs();   // titles may have only just arrived
@@ -578,7 +580,20 @@ function renderProjects(projects) {
     !p.archived || p.path.toLowerCase() === currentCwd.toLowerCase());
   const archived = projects.filter((p) => !active.includes(p));
 
-  for (const proj of active) ui.projects.append(projEl(proj, projects));
+  if (lastHomes.length > 1) {
+    // One group per Claude home (server.py homes()): the system's own chats,
+    // then each plugged-in drive's. A row's group is the home its chats RUN in.
+    for (const home of lastHomes) {
+      const mine = active.filter((p) => (p.home ?? "system") === home.id);
+      const head = document.createElement("h3");
+      head.className = "side-title";
+      head.textContent = `${home.id === "system" ? FA.homeSystem : home.name} (${mine.length})`;
+      ui.projects.append(head);
+      for (const proj of mine) ui.projects.append(projEl(proj, projects));
+    }
+  } else {
+    for (const proj of active) ui.projects.append(projEl(proj, projects));
+  }
 
   if (archived.length) {
     const head = document.createElement("button");

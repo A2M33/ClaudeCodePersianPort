@@ -219,6 +219,9 @@ window.FA = {
   worktreeOf: "این گفتگو در شاخهٔ جدای «{name}» کار می‌کند",
   notGitRepo: "این پوشه مخزن گیت نیست، پس شاخهٔ جدا ندارد",
   projects: "پروژه‌ها",
+  // Sidebar group of the system's own chats, shown only when a drive with its
+  // own Claude home is plugged in (server.py homes()).
+  homeSystem: "این سیستم",
 
   /* Concurrent conversations. Each open session is a separate running Claude —
      «نشست» is the same word the statusline already uses for it. `tabFresh` is
